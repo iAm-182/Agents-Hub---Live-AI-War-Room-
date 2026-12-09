@@ -1,0 +1,410 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: #050811;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+}
+
+/* War room cyber grid background */
+.warroom-grid {
+  background-color: #050811;
+  background-image:
+    radial-gradient(circle at 50% 0%, rgba(34, 211, 238, 0.11), transparent 48%),
+    radial-gradient(circle at 18% 85%, rgba(99, 102, 241, 0.12), transparent 45%),
+    radial-gradient(circle at 85% 75%, rgba(16, 185, 129, 0.08), transparent 45%),
+    linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 34px 34px, 34px 34px;
+}
+
+/* Smooth GPU-composited ECG pulse wave (0 JS re-renders!) */
+.ecg-track {
+  display: flex;
+  width: 240px;
+  animation: ecgSlide 3.6s linear infinite;
+  will-change: transform;
+}
+
+.ecg-track-active {
+  animation-duration: 1.5s;
+}
+
+@keyframes ecgSlide {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-120px); }
+}
+
+/* Lightweight panel without expensive full-screen backdrop blur */
+.glass-panel {
+  background: linear-gradient(180deg, rgba(13, 20, 38, 0.94) 0%, rgba(8, 13, 25, 0.97) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+}
+
+.node-card {
+  background: linear-gradient(165deg, rgba(17, 25, 45, 0.94) 0%, rgba(9, 14, 26, 0.97) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition: transform 0.2s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.node-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.node-thinking {
+  animation: nodePulse 1.5s ease-in-out infinite;
+}
+
+@keyframes nodePulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.45), 0 0 22px rgba(34, 211, 238, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 36px rgba(34, 211, 238, 0.55);
+  }
+}
+
+/* Speech bubble pop-in */
+.speech-bubble {
+  animation: bubblePop 0.28s cubic-bezier(0.22, 1.25, 0.36, 1) forwards;
+}
+
+@keyframes bubblePop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Radar broadcast shockwave */
+.shockwave-ring {
+  animation: shockwaveExpand 1.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes shockwaveExpand {
+  0% {
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0.95;
+  }
+  70% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(3.4);
+    opacity: 0;
+  }
+}
+
+/* Floating mascots in bottom-left dock */
+.float-bob {
+  animation: floatBob 3.4s ease-in-out infinite;
+}
+
+@keyframes floatBob {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-5px); }
+}
+
+/* Flowing SVG connector dash */
+.flow-line {
+  stroke-dasharray: 6 6;
+  animation: dashFlow 1.4s linear infinite;
+}
+
+.flow-line-vivid {
+  stroke-dasharray: 10 8;
+  animation: dashFlowFast 0.55s linear infinite;
+}
+
+@keyframes dashFlow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+@keyframes dashFlowFast {
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+/* ===== FIRE STRIKE ANIME VFX (Event-driven only — 0% CPU at idle) ===== */
+
+/* Owner launch electric flare */
+.owner-launch-flash {
+  animation: ownerLaunchFlash 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes ownerLaunchFlash {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 28px rgba(56, 189, 248, 0.25);
+  }
+  28% {
+    transform: scale(1.045) translateY(-2px);
+    box-shadow: 0 0 0 2px #38bdf8, 0 0 42px rgba(34, 211, 238, 0.9), 0 0 70px rgba(249, 115, 22, 0.45);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 28px rgba(56, 189, 248, 0.22);
+  }
+}
+
+/* Commander impact hit recoil + shake + bright flash */
+.commander-hit-impact {
+  animation: commanderHitImpact 0.62s cubic-bezier(0.18, 0.89, 0.32, 1.28) forwards;
+}
+
+@keyframes commanderHitImpact {
+  0% {
+    transform: scale(1) translate(0, 0);
+  }
+  14% {
+    transform: scale(1.06, 0.91) translate(0, 7px);
+    filter: brightness(1.45);
+  }
+  28% {
+    transform: scale(0.96, 1.05) translate(-6px, -3px);
+    filter: brightness(1.25);
+  }
+  44% {
+    transform: scale(1.03, 0.97) translate(5px, 2px);
+    filter: brightness(1.12);
+  }
+  62% {
+    transform: scale(0.99, 1.01) translate(-3px, -1px);
+  }
+  100% {
+    transform: scale(1) translate(0, 0);
+    filter: brightness(1);
+  }
+}
+
+/* Twin anime shockwave rings on Commander impact */
+.impact-ring-primary {
+  animation: impactRingExpand 0.72s cubic-bezier(0.12, 0.85, 0.25, 1) forwards;
+}
+
+.impact-ring-secondary {
+  animation: impactRingExpand 0.95s cubic-bezier(0.12, 0.85, 0.25, 1) 0.08s forwards;
+}
+
+@keyframes impactRingExpand {
+  0% {
+    transform: translate(-50%, -50%) scale(0.25);
+    opacity: 1;
+  }
+  65% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(3.2);
+    opacity: 0;
+  }
+}
+
+/* Crisp anime starburst spikes on impact */
+.impact-starburst {
+  animation: impactStarburst 0.56s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes impactStarburst {
+  0% {
+    transform: translate(-50%, -50%) scale(0.2) rotate(-18deg);
+    opacity: 1;
+  }
+  38% {
+    transform: translate(-50%, -50%) scale(1.22) rotate(8deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.65) rotate(22deg);
+    opacity: 0;
+  }
+}
+
+/* Manga-style impact callout pop */
+.impact-callout {
+  animation: impactCalloutPop 0.88s cubic-bezier(0.2, 1.35, 0.35, 1) forwards;
+}
+
+@keyframes impactCalloutPop {
+  0% {
+    transform: translate(-50%, 6px) scale(0.45) rotate(-6deg);
+    opacity: 0;
+  }
+  22% {
+    transform: translate(-50%, -8px) scale(1.12) rotate(2deg);
+    opacity: 1;
+  }
+  75% {
+    transform: translate(-50%, -14px) scale(1) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -22px) scale(0.88);
+    opacity: 0;
+  }
+}
+
+/* Agent node neon surge when energy wave reaches it */
+.agent-cascade-ignite {
+  animation: agentIgnitePop 0.52s cubic-bezier(0.22, 1.3, 0.36, 1) forwards;
+}
+
+@keyframes agentIgnitePop {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.035) translateY(-2px);
+    filter: brightness(1.22);
+  }
+  100% {
+    transform: scale(1) translateY(0);
+    filter: brightness(1);
+  }
+}
+
+/* Interactive Fire button blast feedback */
+.fire-btn-blast {
+  animation: fireBtnBlast 0.42s cubic-bezier(0.2, 1.4, 0.35, 1) forwards;
+}
+
+@keyframes fireBtnBlast {
+  0% {
+    transform: scale(0.88, 0.84);
+  }
+  42% {
+    transform: scale(1.07, 1.04);
+    box-shadow: 0 0 0 3px rgba(251, 146, 60, 0.85), 0 0 34px rgba(244, 63, 94, 0.85);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.fire-btn-ring {
+  animation: fireBtnRing 0.48s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes fireBtnRing {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .owner-launch-flash,
+  .commander-hit-impact,
+  .impact-ring-primary,
+  .impact-ring-secondary,
+  .impact-starburst,
+  .impact-callout,
+  .agent-cascade-ignite,
+  .fire-btn-blast,
+  .fire-btn-ring,
+  .flow-line-vivid {
+    animation: none !important;
+  }
+}
+
+/* Live ticker marquee */
+.ticker-track {
+  display: flex;
+  width: max-content;
+  animation: tickerScroll 42s linear infinite;
+}
+
+.ticker-track:hover {
+  animation-play-state: paused;
+}
+
+@keyframes tickerScroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.35);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.4);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.6);
+}
+
+/* Markdown styling inside chat bubbles */
+.md-prose p {
+  margin: 0.3rem 0;
+}
+.md-prose ul,
+.md-prose ol {
+  margin: 0.35rem 0;
+  padding-left: 1.25rem;
+}
+.md-prose ul {
+  list-style-type: disc;
+}
+.md-prose ol {
+  list-style-type: decimal;
+}
+.md-prose h1,
+.md-prose h2,
+.md-prose h3 {
+  font-weight: 700;
+  margin: 0.45rem 0 0.2rem;
+  color: #e2e8f0;
+}
+.md-prose code {
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 4px;
+  padding: 0.08rem 0.35rem;
+  font-size: 0.82em;
+  color: #67e8f9;
+}
+.md-prose pre {
+  background: rgba(2, 6, 23, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  overflow-x: auto;
+  margin: 0.4rem 0;
+}
+.md-prose pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
