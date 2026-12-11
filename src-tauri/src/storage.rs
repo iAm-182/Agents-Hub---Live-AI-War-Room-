@@ -284,6 +284,10 @@ pub struct AppSettings {
   pub watcher_agent_1_name: String,
   #[serde(default = "default_watcher_agent_2")]
   pub watcher_agent_2_name: String,
+  #[serde(default = "default_watcher_roster")]
+  pub watcher_roster_names: String,
+  #[serde(default = "default_watcher_roster_per_cycle")]
+  pub watcher_roster_per_cycle: u64,
   #[serde(default = "default_watcher_interval_secs")]
   pub watcher_interval_secs: u64,
   #[serde(default = "default_watcher_room_name")]
@@ -322,6 +326,14 @@ fn default_watcher_agent_1() -> String {
 
 fn default_watcher_agent_2() -> String {
   "Ragnarök".to_string()
+}
+
+fn default_watcher_roster() -> String {
+  "Kali, Fimbul, Pralaya, Frašō.kərəti".to_string()
+}
+
+fn default_watcher_roster_per_cycle() -> u64 {
+  2
 }
 
 fn default_watcher_interval_secs() -> u64 {
@@ -364,6 +376,8 @@ impl Default for AppSettings {
       watcher_tiktok_url: default_watcher_tiktok_url(),
       watcher_agent_1_name: default_watcher_agent_1(),
       watcher_agent_2_name: default_watcher_agent_2(),
+      watcher_roster_names: default_watcher_roster(),
+      watcher_roster_per_cycle: default_watcher_roster_per_cycle(),
       watcher_interval_secs: default_watcher_interval_secs(),
       watcher_room_name: default_watcher_room_name(),
       watcher_shorts_only: true,

@@ -498,6 +498,130 @@ fn find_watcher_agents(agents: &[Agent], name_1: &str, name_2: &str) -> Option<(
   Some((a1, a2))
 }
 
+/// Roster watcher tambahan (di luar 2 lead): agen-agen yang ikut menonton dan
+/// menulis verdict DI DALAM room watch, supaya room itu terdaftar sebagai chat
+/// di Muse mereka dan verdict mereka masuk ledger room (bukan log lokal).
+/// Daftar dibaca dari settings `watcher_roster_names` (comma-separated, cocok
+/// dengan nama/codename seperti find_watcher_agents). Kalau daftar kosong,
+/// semua agen aktif kecuali 2 lead dipakai sebagai roster.
+fn find_watcher_roster(
+  agents: &[Agent],
+  roster_csv: &str,
+  exclude_ids: &[String],
+) -> Vec<Agent> {
+  let enabled: Vec<Agent> = agents
+    .iter()
+    .filter(|a| a.enabled && !exclude_ids.contains(&a.id))
+    .cloned()
+    .collect();
+  let wanted: Vec<String> = roster_csv
+    .split(',')
+    .map(|s| s.trim().to_ascii_lowercase())
+    .filter(|s| !s.is_empty())
+    .collect();
+  if wanted.is_empty() {
+    return enabled;
+  }
+  let mut out: Vec<Agent> = Vec::new();
+  for name in &wanted {
+    if let Some(a) = enabled.iter().find(|a| {
+      a.name.to_ascii_lowercase() == *name
+        || a.codename.to_ascii_lowercase() == *name
+        || a.name.to_ascii_lowercase().contains(name.as_str())
+    }) {
+      if !out.iter().any(|x| x.id == a.id) {
+        out.push(a.clone());
+      }
+    }
+  }
+  out
+}
+
+/// Satu giliran roster per siklus: prompt N roster agent berikutnya
+/// (round-robin dari `cycle_count`, N = `watcher_roster_per_cycle`) di room
+/// watch, minta mereka tonton 1 video terbaru dan tulis verdict di room itu.
+/// Best-effort: agen yang gagal diprompt dicatat sebagai pesan sistem di room
+/// dan siklus lanjut ke agen berikutnya; kegagalan roster TIDAK menggagalkan
+/// siklus utama 2 lead.
+async fn run_roster_coverage_pass(
+  events: &Arc<EventHub>,
+  db: &Arc<Database>,
+  settings: &crate::storage::AppSettings,
+  room_id: &str,
+  cycle_count: u64,
+) {
+  let agents = match db.list_agents() {
+    Ok(a) => a,
+    Err(_) => return,
+  };
+  let leads = find_watcher_agents(
+    &agents,
+    &settings.watcher_agent_1_name,
+    &settings.watcher_agent_2_name,
+  );
+  let exclude: Vec<String> = match leads {
+    Some((a1, a2)) => vec![a1.id, a2.id],
+    None => vec![],
+  };
+  let roster = find_watcher_roster(&agents, &settings.watcher_roster_names, &exclude);
+  if roster.is_empty() {
+    return;
+  }
+  let per_cycle = settings.watcher_roster_per_cycle.clamp(1, 10) as usize;
+  let start = ((cycle_count as usize).saturating_mul(per_cycle)) % roster.len();
+  let mut picked: Vec<Agent> = Vec::new();
+  for i in 0..per_cycle {
+    let a = roster[(start + i) % roster.len()].clone();
+    if !picked.iter().any(|x| x.id == a.id) {
+      picked.push(a);
+    }
+  }
+  for agent in picked {
+    let prompt = format!(
+      "[SYSTEM: WATCH COVERAGE — {}]\nTugas: tonton 1 video TERBARU YouTube @KlipKlopGG (channel UCoEA-uDe6qoxrYv2NhEp0nQ) ATAU TikTok @klip.klop64 yang belum ada verdict-mu, lalu TULIS VERDICTMU DI ROOM INI dengan format exact:\n[WATCHING / NEEDS_FIX] | videoId | platform | alasan singkat | @{} | waktu WIB\nAturan: cek channel resmi dulu (jangan channel lain), jangan invent alasan, kalau cacat belum terbukti tulis WATCHING + catatan belum terverifikasi.",
+      agent.name, agent.name
+    );
+    match orchestrator::execute_single_agent(
+      events,
+      db,
+      settings,
+      &agent,
+      room_id,
+      cycle_count as i64,
+      "watch",
+      &prompt,
+      "watcher-roster",
+    )
+    .await
+    {
+      Ok(_) => {}
+      Err(e) => {
+        let m = ChatMessage {
+          id: Uuid::new_v4().to_string(),
+          room_id: room_id.to_string(),
+          sender_type: "system".to_string(),
+          agent_id: Some(agent.id.clone()),
+          agent_name: Some("Watchdog YT+TT (24/7)".to_string()),
+          agent_role: Some("Continuous Post-Upload Monitor".to_string()),
+          agent_color: Some("#22d3ee".to_string()),
+          content: format!(
+            "[ROSTER] {} tidak bisa diprompt siklus ini: {}",
+            agent.name, e
+          ),
+          provider_used: Some("watchdog-roster".to_string()),
+          round_num: cycle_count as i64,
+          mode: Some("watch".to_string()),
+          latency_ms: None,
+          receipts: vec!["⚠️".to_string()],
+          created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = db.insert_message(&m);
+        events.emit(WarRoomEvent::MessageCreated { message: m });
+      }
+    }
+  }
+}
+
 fn build_telemetry_watch_audit(
   probe: &VideoProbe,
   agent_name: &str,
@@ -992,6 +1116,16 @@ WAJIB mulai jawaban dengan salah satu tag exact: [PASSED], [WATCHING], atau [NEE
     st.last_verdict = Some(verdict);
     st.last_error = None;
   }
+
+  // Roster coverage: daftarkan room watch ke watcher roster (round-robin)
+  // supaya room ini terdaftar sebagai chat di Muse tiap watcher dan verdict
+  // mereka masuk ledger room. Best-effort, tidak menggagalkan siklus.
+  let cycle_no = ctrl
+    .status
+    .lock()
+    .map(|st| st.cycle_count)
+    .unwrap_or(0);
+  run_roster_coverage_pass(events, db, &settings, &room.id, cycle_no).await;
 
   Ok(Some(report))
 }
