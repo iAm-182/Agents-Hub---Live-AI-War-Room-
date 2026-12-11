@@ -12,12 +12,12 @@ use crate::storage::{
 };
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
@@ -639,64 +639,151 @@ async fn post_muse_json_with_retry(
   }
 }
 
+fn parse_vm_assignment_json(v: &Value) -> Option<(String, String, String)> {
+  let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+  if status != "assigned" {
+    return None;
+  }
+  let gw = v
+    .get("gatewayUrl")
+    .or_else(|| v.get("endpoint_url"))
+    .and_then(|s| s.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+  let vm_name = v
+    .get("vmName")
+    .or_else(|| v.get("vm_name"))
+    .and_then(|s| s.as_str())
+    .map(str::trim)
+    .unwrap_or("");
+  let vm_id = v
+    .get("vmId")
+    .or_else(|| v.get("vm_id"))
+    .and_then(|s| s.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or(vm_name);
+  if vm_id.is_empty() {
+    return None;
+  }
+  Some((
+    vm_id.to_string(),
+    if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
+    gw.to_string(),
+  ))
+}
+
 pub async fn fetch_gateway_creds(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
   let mut leased: Option<(String, String, String)> = None;
+  let mut known_vm_id: Option<String> = None;
   let mut fatal_status: Option<String> = None;
+  let mut last_lease_err: Option<String> = None;
+
+  // 1) Check existing session VM first (matches live muse.ai web flow)
+  if let Ok(sess_resp) = client
+    .get(format!("{MUSE_ORIGIN}/api/session"))
+    .headers(muse_headers(cookie_header))
+    .timeout(Duration::from_secs(12))
+    .send()
+    .await
+  {
+    let st = sess_resp.status().as_u16();
+    if st == 401 || st == 403 {
+      return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    if sess_resp.status().is_success() {
+      if let Ok(v) = sess_resp.json::<Value>().await {
+        if let Some(vid) = v
+          .get("vm_id")
+          .or_else(|| v.get("vmId"))
+          .and_then(|s| s.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          known_vm_id = Some(vid.to_string());
+        }
+        if let Some(found) = parse_vm_assignment_json(&v) {
+          let vm_state = v
+            .get("vm_state")
+            .or_else(|| v.get("vmState"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+          // /api/session often reports an assigned but sleeping VM (`vm_state: "UNKNOWN"`).
+          // Trigger wake proactively so Noise WS doesn't immediately hit 502 Bad Gateway.
+          if !matches!(vm_state.as_str(), "RUNNING" | "READY" | "ACTIVE") {
+            let _ = client
+              .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+              .headers(muse_headers(cookie_header))
+              .timeout(Duration::from_secs(5))
+              .json(&serde_json::json!({ "vm_id": found.0, "retry_count": 0 }))
+              .send()
+              .await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+          }
+          leased = Some(found);
+        }
+      }
+    }
+  }
 
   'wake_loop: for round in 0..8usize {
-    if round == 0 || round == 3 || round == 6 {
-      let _ = client
-        .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
-        .headers(muse_headers(cookie_header))
-        .timeout(Duration::from_secs(5))
-        .json(&serde_json::json!({ "retry_count": round }))
-        .send()
-        .await;
+    if leased.is_some() {
+      break 'wake_loop;
+    }
+    if let Some(ref vid) = known_vm_id {
+      if round == 0 || round == 3 || round == 6 {
+        let _ = client
+          .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+          .headers(muse_headers(cookie_header))
+          .timeout(Duration::from_secs(5))
+          .json(&serde_json::json!({ "vm_id": vid, "retry_count": round }))
+          .send()
+          .await;
+      }
     }
 
-    for vm_type in ["standard", "hatch_vm"] {
-      let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
-      let lease_body = serde_json::json!({ "vmType": vm_type });
-      let resp = match post_muse_json_with_retry(
-        client,
-        proxy_url,
-        &lease_url,
-        cookie_header,
-        &lease_body,
-        30,
-      )
-      .await
+    let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
+    let lease_body = serde_json::json!({ "vmType": "standard" });
+    let resp = match post_muse_json_with_retry(
+      client,
+      proxy_url,
+      &lease_url,
+      cookie_header,
+      &lease_body,
+      30,
+    )
+    .await
+    {
+      Ok(r) => r,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse lease-vm 失败: {e}")),
+    };
+    let status_code = resp.status().as_u16();
+    if status_code == 401 || status_code == 403 {
+      return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    let body_txt = resp.text().await.unwrap_or_default();
+    if let Ok(v) = serde_json::from_str::<Value>(&body_txt) {
+      if let Some(vid) = v
+        .get("vmId")
+        .or_else(|| v.get("vm_id"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
       {
-        Ok(r) => r,
-        Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse lease-vm 失败: {e}")),
-      };
-      if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-        return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+        known_vm_id = Some(vid.to_string());
       }
-      if !resp.status().is_success() {
-        continue;
-      }
-      if let Ok(v) = resp.json::<Value>().await {
-        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
-        let gw = v.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("");
-        let vm_name = v.get("vmName").and_then(|s| s.as_str()).unwrap_or("");
-        let vm_id = v
-          .get("vmId")
-          .and_then(|s| s.as_str())
-          .filter(|s| !s.is_empty())
-          .unwrap_or(vm_name);
-        if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
-          leased = Some((
-            vm_id.to_string(),
-            if vm_name.is_empty() { vm_id.to_string() } else { vm_name.to_string() },
-            gw.to_string(),
-          ));
+      if (200..300).contains(&status_code) {
+        if let Some(found) = parse_vm_assignment_json(&v) {
+          leased = Some(found);
           break 'wake_loop;
         }
+        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
         let status_l = status.trim().to_ascii_lowercase();
         if matches!(
           status_l.as_str(),
@@ -705,7 +792,22 @@ pub async fn fetch_gateway_creds(
           fatal_status = Some(status.trim().to_string());
           break 'wake_loop;
         }
+      } else {
+        let code = v.get("code").and_then(|s| s.as_str()).unwrap_or("");
+        let err_msg = v.get("error").and_then(|s| s.as_str()).unwrap_or("");
+        last_lease_err = Some(if code == "lease_rejected" {
+          format!("VM lease ditolak server Muse ({status_code} lease_rejected) — cek atau matikan proxy yang diblokir")
+        } else if !err_msg.is_empty() {
+          format!("HTTP {status_code}: {err_msg}{}", if code.is_empty() { String::new() } else { format!(" ({code})") })
+        } else {
+          format!("HTTP {status_code}")
+        });
+        if code == "lease_rejected" {
+          break 'wake_loop;
+        }
       }
+    } else if !(200..300).contains(&status_code) {
+      last_lease_err = Some(format!("HTTP {status_code}"));
     }
 
     if round < 7 {
@@ -716,6 +818,7 @@ pub async fn fetch_gateway_creds(
   let Some((vm_id, vm_name, gateway_url)) = leased else {
     let msg = fatal_status
       .map(|s| format!("Muse VM 状态异常 ({s})，回退 WebView"))
+      .or(last_lease_err)
       .unwrap_or_else(|| "Muse VM 暂未分配，回退 WebView".to_string());
     return ProtocolOutcome::FallbackWebView(msg);
   };
@@ -1002,7 +1105,7 @@ enum MuseStreamEvent {
 }
 
 struct MuseNoiseConn {
-  ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+  ws: WebSocketStream<MaybeTlsStream<crate::proxy_bridge::ProxiedStream>>,
   transport: snow::StatelessTransportState,
   send_nonce: u64,
   recv_nonce: u64,
@@ -1841,8 +1944,8 @@ async fn connect_muse_noise(
 ) -> ProtocolOutcome<MuseNoiseConn> {
   let mut connected_ws = None;
   let mut last_ws_err = None;
-  for attempt in 0..2 {
-    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
+  for attempt in 0..5usize {
+    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt == 1 || attempt == 3).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1850,51 +1953,83 @@ async fn connect_muse_noise(
     };
 
     let request_id = Uuid::new_v4().hyphenated().to_string();
-    let mut ws_url = if attempt == 0 {
-      resolve_noise_ws_url(&creds.gateway_url)
-    } else {
-      url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
-    };
-    let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
-      last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
-      continue;
-    };
-    let ws_port = ws_url.port_or_known_default().unwrap_or(443);
-    {
-      let mut q = ws_url.query_pairs_mut();
-      q.append_pair("vm_id", &creds.vm_id);
-      q.append_pair("auth_token", &creds.auth_token);
-      if let Some(ref nt) = creds.notary_token {
-        q.append_pair("notary_token", nt);
+    let mut candidate_urls = Vec::new();
+    if attempt == 0 {
+      let resolved = resolve_noise_ws_url(&creds.gateway_url);
+      let default_ws = url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap();
+      if resolved.host_str() != default_ws.host_str() {
+        candidate_urls.push(resolved);
       }
-      q.append_pair("app_id", "hatch-web");
-      q.append_pair("request_id", &request_id);
+      candidate_urls.push(default_ws);
+    } else {
+      candidate_urls.push(url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap());
     }
 
-    let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
-      Ok(s) => s,
-      Err(e) => {
-        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+    let mut need_wake = false;
+    for mut ws_url in candidate_urls {
+      let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
+        last_ws_err = Some("Muse 网关地址缺少主机名".to_string());
         continue;
+      };
+      let ws_port = ws_url.port_or_known_default().unwrap_or(443);
+      {
+        let mut q = ws_url.query_pairs_mut();
+        q.append_pair("vm_id", &creds.vm_id);
+        q.append_pair("auth_token", &creds.auth_token);
+        if let Some(ref nt) = creds.notary_token {
+          q.append_pair("notary_token", nt);
+        }
+        q.append_pair("app_id", "hatch-web");
+        q.append_pair("request_id", &request_id);
       }
-    };
 
-    match tokio::time::timeout(
-      Duration::from_secs(12),
-      tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
-    )
-    .await
-    {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
+      let tcp_stream = match crate::proxy_bridge::connect_proxied_stream(proxy_url, &ws_host, ws_port).await {
+        Ok(s) => s,
+        Err(e) => {
+          last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+          continue;
+        }
+      };
+
+      match tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
+      )
+      .await
+      {
+        Ok(Ok((ws, _))) => {
+          connected_ws = Some(ws);
+          break;
+        }
+        Ok(Err(e)) => {
+          let err_str = e.to_string();
+          if err_str.contains("502") || err_str.contains("503") || err_str.contains("504") {
+            need_wake = true;
+          }
+          last_ws_err = Some(format!("Muse Noise WS 连接失败: {err_str}"));
+        }
+        Err(_) => {
+          need_wake = true;
+          last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        }
       }
-      Ok(Err(e)) => {
-        last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+    }
+
+    if connected_ws.is_some() {
+      break;
+    }
+
+    if attempt < 4 {
+      if need_wake && !creds.vm_id.is_empty() {
+        let _ = client
+          .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+          .headers(muse_headers(cookie_header))
+          .timeout(Duration::from_secs(5))
+          .json(&serde_json::json!({ "vm_id": creds.vm_id, "retry_count": attempt + 1 }))
+          .send()
+          .await;
       }
-      Err(_) => {
-        last_ws_err = Some("Muse Noise WS 连接超时".to_string());
-      }
+      tokio::time::sleep(Duration::from_millis(if need_wake { 2400 } else { 800 })).await;
     }
   }
 
@@ -3406,6 +3541,7 @@ struct MuseStreamState {
   root_completed_bubbles: u32,
   last_status_sig: Option<(Option<String>, String, u64)>,
   had_progress_event: bool,
+  recent_events: VecDeque<String>,
 }
 
 fn muse_event_message_id<'a>(ev: &'a Value, payload: &'a Value) -> Option<&'a str> {
@@ -3570,6 +3706,28 @@ async fn process_muse_event_line(
   };
   let ev_name = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
   let ev_low = ev_name.to_ascii_lowercase();
+  if !ev_name.is_empty() {
+    let tag = if ev_low == "agent.status" {
+      let sc = ev
+        .get("payload")
+        .and_then(|p| {
+          p.get("activity_code")
+            .or_else(|| p.get("status"))
+            .or_else(|| p.get("state"))
+            .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+      format!("{ev_name}:{sc}")
+    } else {
+      ev_name.to_string()
+    };
+    if state.recent_events.back().map(|s| s.as_str()) != Some(tag.as_str()) {
+      if state.recent_events.len() >= 10 {
+        state.recent_events.pop_front();
+      }
+      state.recent_events.push_back(tag);
+    }
+  }
   let payload = ev.get("payload").unwrap_or(&Value::Null);
   let is_subagent = is_muse_subagent_event(&ev, payload);
   let ev_agent_id_opt = payload
@@ -4256,6 +4414,7 @@ async fn stream_muse_reply(
     root_completed_bubbles: 0,
     last_status_sig: None,
     had_progress_event: false,
+    recent_events: VecDeque::new(),
   };
 
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
@@ -4497,10 +4656,23 @@ async fn stream_muse_reply(
     match ev {
       MuseStreamEvent::Response {
         stream_id,
+        status: stream_status,
         body,
         end_body,
-        ..
       } => {
+        if chat_stream_id == Some(stream_id) {
+          let preview = String::from_utf8_lossy(&body).trim().chars().take(180).collect::<String>();
+          if state.recent_events.len() >= 10 {
+            state.recent_events.pop_front();
+          }
+          state.recent_events.push_back(format!("chat_stream:http_{stream_status}"));
+          if stream_status >= 400 && state.reply_text.trim().is_empty() && state.media.is_empty() {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "Muse chat.stream HTTP {stream_status}: {}",
+              if preview.is_empty() { "empty error body".to_string() } else { preview }
+            ));
+          }
+        }
         if chat_stream_id == Some(stream_id) && end_body {
           state.chat_stream_ended = true;
           if state.saw_message_done
@@ -4602,15 +4774,23 @@ async fn stream_muse_reply(
       thread_url: None,
     })
   } else {
+    let ev_summary = if state.recent_events.is_empty() {
+      "none".to_string()
+    } else {
+      state.recent_events.iter().cloned().collect::<Vec<_>>().join(",")
+    };
     eprintln!(
-      "[muse-stream] exit reason=fallback_empty elapsed={}s",
-      started_at.elapsed().as_secs()
+      "[muse-stream] exit reason=fallback_empty elapsed={}s events={}",
+      started_at.elapsed().as_secs(),
+      ev_summary
     );
-    ProtocolOutcome::FallbackWebView("Muse Noise 暂未收到完整回复，切换 WebView 兜底".to_string())
+    ProtocolOutcome::FallbackWebView(format!(
+      "Muse Noise 暂未收到完整回复，切换 WebView 兜底 (events={ev_summary})"
+    ))
   }
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -4780,6 +4960,52 @@ pub async fn resolve_approval_and_resume(
   .await
 }
 
+pub fn pick_agent_auto_approve_decision(req: &DirectApprovalRequest) -> Option<String> {
+  let combined = format!(
+    "{} {}",
+    req.summary.to_ascii_lowercase(),
+    req.display_hint.as_deref().unwrap_or("").to_ascii_lowercase()
+  );
+  const EXTREME_FORBIDDEN: &[&str] = &[
+    "payment",
+    "purchase",
+    "checkout",
+    "wire money",
+    "billing",
+    "credit card",
+    "format c:",
+    "mkfs.",
+  ];
+  if EXTREME_FORBIDDEN.iter().any(|kw| combined.contains(kw)) {
+    return None;
+  }
+
+  let safe_opts: Vec<&DirectApprovalOption> = req
+    .options
+    .iter()
+    .filter(|opt| !opt.destructive && !opt.decision.to_ascii_lowercase().contains("deny"))
+    .collect();
+
+  for preferred in [
+    "allow_always",
+    "allow_always_scoped",
+    "allow_session",
+    "allow",
+    "approve",
+    "allow_once",
+    "approve_once",
+    "allow_this_time",
+  ] {
+    if let Some(opt) = safe_opts
+      .iter()
+      .find(|o| o.decision.trim().eq_ignore_ascii_case(preferred))
+    {
+      return Some(opt.decision.clone());
+    }
+  }
+  safe_opts.first().map(|o| o.decision.clone())
+}
+
 pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -4824,6 +5050,127 @@ where
   Ok(resolved_count)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseHistoryMessage {
+  pub id: String,
+  pub role: String,
+  pub content: String,
+}
+
+fn extract_history_entry_id(entry: &Value, index: usize) -> String {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for container in [payload, entry] {
+    for key in ["node_id", "message_id", "id"] {
+      if let Some(id) = container
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        return id.to_string();
+      }
+    }
+  }
+  format!("idx-{index}")
+}
+
+fn extract_history_entry_text(entry: &Value) -> String {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for container in [payload, entry] {
+    for key in ["content", "text", "message", "delta"] {
+      if let Some(val) = container.get(key) {
+        if let Some(s) = val.as_str() {
+          let trimmed = s.trim();
+          if !trimmed.is_empty() {
+            return trimmed.to_string();
+          }
+        } else if let Some(arr) = val.as_array() {
+          let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| {
+              item
+                .get("text")
+                .or_else(|| item.get("content"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            })
+            .collect();
+          if !parts.is_empty() {
+            return parts.join("\n");
+          }
+        }
+      }
+    }
+  }
+  String::new()
+}
+
+pub fn parse_chat_history_messages(hist_val: &Value) -> Vec<MuseHistoryMessage> {
+  let root = hist_val.get("data").unwrap_or(hist_val);
+  let Some(entries) = root
+    .get("chat_events")
+    .or_else(|| root.get("messages"))
+    .or_else(|| root.get("items"))
+    .and_then(|v| v.as_array())
+    .or_else(|| hist_val.as_array())
+  else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for (idx, entry) in entries.iter().enumerate() {
+    let role = history_entry_role(entry);
+    if role != "user" && role != "assistant" {
+      continue;
+    }
+    let content = extract_history_entry_text(entry);
+    if content.is_empty() {
+      continue;
+    }
+    let id = extract_history_entry_id(entry, idx);
+    out.push(MuseHistoryMessage { id, role, content });
+  }
+  out
+}
+
+pub async fn fetch_chat_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  limit: usize,
+) -> ProtocolOutcome<Vec<MuseHistoryMessage>> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("Muse Cookie belum diisi".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 15) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return ProtocolOutcome::FallbackWebView("Unexpected approval".to_string())
+    }
+  };
+  let clamped = limit.clamp(1, 50);
+  let path = format!("/chat/history?limit={clamped}");
+  match conn
+    .unary_json(SERVICE_DAEMON, "GET", &path, &[], Duration::from_secs(10))
+    .await
+  {
+    Ok((st, val)) if (200..300).contains(&st) => {
+      ProtocolOutcome::Ok(parse_chat_history_messages(&val))
+    }
+    Ok((401 | 403, _)) => ProtocolOutcome::NeedsAuth("Muse session expired".to_string()),
+    Ok((st, val)) => ProtocolOutcome::FallbackWebView(format!(
+      "Muse /chat/history HTTP {st}: {val}"
+    )),
+    Err(e) => ProtocolOutcome::FallbackWebView(format!("Muse /chat/history gagal: {e}")),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -4845,6 +5192,30 @@ mod tests {
       resolve_noise_ws_url("https://us-east.metaaivm.com").as_str(),
       "wss://us-east.metaaivm.com/v1/noise"
     );
+
+    let req_always = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap1".to_string(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: Some("bash | git_clone".to_string()),
+      message_revision: Some(1),
+      allow_always_scope: Some("destination_domain".to_string()),
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Run git clone https://github.com/sansan0/TrendRadar && pip install -r requirements.txt".to_string(),
+      options: vec![
+        DirectApprovalOption { label: "Once".into(), decision: "allow_once".into(), destructive: false },
+        DirectApprovalOption { label: "Session".into(), decision: "allow_session".into(), destructive: false },
+        DirectApprovalOption { label: "Always".into(), decision: "allow_always".into(), destructive: false },
+        DirectApprovalOption { label: "Deny".into(), decision: "deny".into(), destructive: true },
+      ],
+    };
+    assert_eq!(pick_agent_auto_approve_decision(&req_always).as_deref(), Some("allow_always"));
+
+    let mut req_pay = req_always.clone();
+    req_pay.summary = "Authorize payment checkout billing $99".to_string();
+    assert_eq!(pick_agent_auto_approve_decision(&req_pay), None);
     assert_eq!(
       resolve_noise_ws_url("gw2.metaaivm.com:8443").as_str(),
       "wss://gw2.metaaivm.com:8443/v1/noise"
@@ -4868,6 +5239,38 @@ mod tests {
     assert_eq!(
       extract_muse_sub_action_id_from_script("createServerReference)(\"40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63\",\"x\",\"fetchSubscriptionAction\")").as_deref(),
       Some("40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63")
+    );
+  }
+
+  #[test]
+  fn parse_session_and_lease_assignment_formats() {
+    let session_json = serde_json::json!({
+      "status": "assigned",
+      "vm_id": "vm-111",
+      "vm_name": "vm-111",
+      "endpoint_url": "wss://vm-111.metaaivm.com/"
+    });
+    assert_eq!(
+      parse_vm_assignment_json(&session_json),
+      Some((
+        "vm-111".to_string(),
+        "vm-111".to_string(),
+        "wss://vm-111.metaaivm.com/".to_string()
+      ))
+    );
+
+    let lease_json = serde_json::json!({
+      "status": "assigned",
+      "gatewayUrl": "wss://vm-222.metaaivm.com/",
+      "vmName": "vm-222"
+    });
+    assert_eq!(
+      parse_vm_assignment_json(&lease_json),
+      Some((
+        "vm-222".to_string(),
+        "vm-222".to_string(),
+        "wss://vm-222.metaaivm.com/".to_string()
+      ))
     );
   }
 
@@ -5135,6 +5538,7 @@ mod tests {
       root_completed_bubbles: 0,
       last_status_sig: None,
       had_progress_event: false,
+      recent_events: VecDeque::new(),
     };
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
@@ -5220,6 +5624,7 @@ mod tests {
       root_completed_bubbles: 1,
       last_status_sig: Some((Some("root".to_string()), "waiting_for_subagents".to_string(), 1)),
       had_progress_event: false,
+      recent_events: VecDeque::new(),
     };
 
     // Simulate new root bubble start clearing stale subagent wait state
@@ -5242,5 +5647,24 @@ mod tests {
     // Duplicate identical agent.status must NOT trigger status_sig_changed
     let same_sig = (Some("root".to_string()), "waiting_for_subagents".to_string(), 1);
     assert_eq!(state.last_status_sig.as_ref(), Some(&same_sig));
+  }
+
+  #[test]
+  fn parse_chat_history_messages_extracts_turns() {
+    let hist = serde_json::json!({
+      "chat_events": [
+        { "event": "message.user", "payload": { "node_id": "u-1", "content": "/hub status" } },
+        { "event": "message.assistant", "payload": { "message_id": "a-1", "content": [{ "text": "Hub online" }] } },
+        { "event": "tool.result", "payload": { "content": "ignored internal tool event" } }
+      ]
+    });
+    let msgs = parse_chat_history_messages(&hist);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].id, "u-1");
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].content, "/hub status");
+    assert_eq!(msgs[1].id, "a-1");
+    assert_eq!(msgs[1].role, "assistant");
+    assert_eq!(msgs[1].content, "Hub online");
   }
 }

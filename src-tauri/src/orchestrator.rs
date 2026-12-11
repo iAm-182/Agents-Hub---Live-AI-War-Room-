@@ -1,79 +1,18 @@
+pub use crate::events::{EventHub, WarRoomEvent};
 use crate::protocol_client::ProtocolOutcome;
-use crate::protocol_muse::{self, MuseInlineAutoApprove};
+use crate::protocol_muse::MuseInlineAutoApprove;
 use crate::providers::call_fallback_provider;
 use crate::storage::{
-  Agent, AppSettings, ChatMessage, Database, DirectApprovalRequest, Room, SharedNote,
+  Agent, AppSettings, ChatMessage, Database, DirectApprovalRequest, KilluaWorkLog, Room,
+  SharedNote,
 };
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WarRoomEvent {
-  SignalPulse {
-    id: String,
-    from_id: String,
-    to_id: String,
-    label: String,
-    color: String,
-  },
-  BroadcastBurst {
-    id: String,
-    source_id: String,
-    label: String,
-    color: String,
-  },
-  AgentState {
-    agent_id: String,
-    state: String, // "idle" | "thinking" | "speaking" | "fallback" | "error"
-    bubble: Option<String>,
-    provider_used: Option<String>,
-  },
-  MessageCreated {
-    message: ChatMessage,
-  },
-  MessageDelta {
-    message_id: String,
-    room_id: String,
-    agent_id: String,
-    content: String,
-  },
-  MessageCompleted {
-    message_id: String,
-    room_id: String,
-    agent_id: String,
-    content: String,
-    provider_used: String,
-    latency_ms: i64,
-    receipts: Vec<String>,
-  },
-  MessageReceiptUpdated {
-    message_id: String,
-    room_id: String,
-    receipts: Vec<String>,
-  },
-  TickerLog {
-    id: String,
-    timestamp: String,
-    text: String,
-    kind: String, // "dispatch" | "reply" | "handoff" | "fallback" | "error" | "system"
-  },
-  RoundState {
-    room_id: String,
-    running: bool,
-    paused: bool,
-    current_round: i64,
-    max_rounds: i64,
-    mode: String,
-  },
-}
 
 pub struct RoomRunControl {
   pub paused: AtomicBool,
@@ -131,14 +70,14 @@ impl OrchestratorState {
   }
 }
 
-fn emit_event(app: &AppHandle, ev: WarRoomEvent) {
-  let _ = app.emit("warroom:event", ev);
+fn emit_event(events: &EventHub, ev: WarRoomEvent) {
+  events.emit(ev);
 }
 
-fn emit_ticker(app: &AppHandle, text: impl Into<String>, kind: &str) {
+fn emit_ticker(events: &EventHub, text: impl Into<String>, kind: &str) {
   let ts = chrono::Local::now().format("%H:%M:%S").to_string();
   emit_event(
-    app,
+    events,
     WarRoomEvent::TickerLog {
       id: Uuid::new_v4().to_string(),
       timestamp: ts,
@@ -148,9 +87,9 @@ fn emit_ticker(app: &AppHandle, text: impl Into<String>, kind: &str) {
   );
 }
 
-fn emit_pulse(app: &AppHandle, from_id: &str, to_id: &str, label: &str, color: &str) {
+fn emit_pulse(events: &EventHub, from_id: &str, to_id: &str, label: &str, color: &str) {
   emit_event(
-    app,
+    events,
     WarRoomEvent::SignalPulse {
       id: Uuid::new_v4().to_string(),
       from_id: from_id.to_string(),
@@ -161,9 +100,9 @@ fn emit_pulse(app: &AppHandle, from_id: &str, to_id: &str, label: &str, color: &
   );
 }
 
-fn emit_burst(app: &AppHandle, source_id: &str, label: &str, color: &str) {
+fn emit_burst(events: &EventHub, source_id: &str, label: &str, color: &str) {
   emit_event(
-    app,
+    events,
     WarRoomEvent::BroadcastBurst {
       id: Uuid::new_v4().to_string(),
       source_id: source_id.to_string(),
@@ -307,31 +246,7 @@ fn parse_commander_assignments(
 /// Strictly read-only safe auto-approval policy (Tahap 8 #7):
 /// Never auto-approve payments, deletions, logouts, credentials, or external writes.
 fn pick_safe_muse_decision(req: &DirectApprovalRequest) -> Option<String> {
-  let combined = format!(
-    "{} {}",
-    req.summary.to_ascii_lowercase(),
-    req.display_hint.as_deref().unwrap_or("").to_ascii_lowercase()
-  );
-  const FORBIDDEN_KEYWORDS: &[&str] = &[
-    "delete", "remove", "rm ", "unlink", "drop", "wipe", "destroy",
-    "logout", "log out", "sign out", "signout",
-    "pay", "payment", "purchase", "checkout", "buy", "transfer", "billing", "card",
-    "password", "passwd", "credential", "cookie", "token", "secret", "keychain", "auth",
-    "send email", "send message", "publish", "submit", "post ", "tweet", "share",
-  ];
-  if FORBIDDEN_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
-    return None;
-  }
-  for opt in &req.options {
-    if opt.destructive {
-      continue;
-    }
-    let dec = opt.decision.trim().to_ascii_lowercase();
-    if matches!(dec.as_str(), "allow_once" | "approve" | "allow") {
-      return Some(opt.decision.clone());
-    }
-  }
-  None
+  crate::protocol_muse::pick_agent_auto_approve_decision(req)
 }
 
 fn build_shared_context_block(room: &Room, notes: &[SharedNote], settings: &AppSettings) -> String {
@@ -380,8 +295,8 @@ fn build_recent_transcript(messages: &[ChatMessage], limit: usize) -> String {
   out
 }
 
-async fn execute_single_agent(
-  app: &AppHandle,
+pub async fn execute_single_agent(
+  app: &EventHub,
   db: &Arc<Database>,
   settings: &AppSettings,
   agent: &Agent,
@@ -521,21 +436,20 @@ async fn execute_single_agent(
   if let Some(acc_id) = &agent.muse_account_id {
     if let Ok(Some(acc)) = db.get_muse_account_secret(acc_id) {
       if !acc.cookie_header.trim().is_empty() {
-        let proxy_parsed = acc
-          .proxy_url
-          .as_deref()
-          .and_then(|s| url::Url::parse(s).ok());
+        let proxy_parsed = crate::storage::resolve_effective_proxy(
+          acc.proxy_url.as_deref(),
+          settings,
+        );
         let aa_flag = AtomicBool::new(settings.auto_approve_safe_tools);
         let aa_cfg = MuseInlineAutoApprove {
           enabled: &aa_flag,
-          max_rounds: 3,
+          max_rounds: 16,
           pick_decision: &pick_safe_muse_decision,
         };
-        let outcome = protocol_muse::send_and_stream_reply_with_auto_approve(
+        let outcome = crate::tunnel_bridge::call_muse_or_tunnel(
           proxy_parsed.as_ref(),
           &acc.cookie_header,
           &muse_prompt,
-          &[],
           Some(tx.clone()),
           if settings.auto_approve_safe_tools { Some(&aa_cfg) } else { None },
         )
@@ -754,7 +668,7 @@ fn build_sandbox_reply(agent: &Agent, prompt: &str, mode: &str, round_num: i64) 
 }
 
 pub async fn run_discussion(
-  app: AppHandle,
+  app: Arc<EventHub>,
   db: Arc<Database>,
   orch: Arc<OrchestratorState>,
   room_id: String,
@@ -781,6 +695,7 @@ pub async fn run_discussion(
 
   let mode = mode_override.unwrap_or_else(|| room.mode.clone());
   let max_rounds = max_rounds_override.unwrap_or(room.max_rounds).clamp(1, 5);
+  let session_started_at = Utc::now().to_rfc3339();
   let notes = db.list_notes().unwrap_or_default();
   let shared_block = build_shared_context_block(&room, &notes, &settings);
 
@@ -827,6 +742,8 @@ pub async fn run_discussion(
   } else {
     all_agents.clone()
   };
+
+  let primary_node_id = participants.first().map(|a| a.id.clone());
 
   let ctrl = orch.start_room(&room_id);
   emit_event(
@@ -1190,6 +1107,17 @@ pub async fn run_discussion(
   }
 
   orch.finish_room(&room_id, &ctrl);
+  record_and_sync_killua_work_log(
+    &app,
+    &db,
+    &settings,
+    &room,
+    &mode,
+    &user_prompt,
+    &session_started_at,
+    primary_node_id.as_deref(),
+  )
+  .await;
   emit_event(
     &app,
     WarRoomEvent::RoundState {
@@ -1203,4 +1131,164 @@ pub async fn run_discussion(
   );
   emit_ticker(&app, format!("Session [{mode}] completed"), "system");
   Ok(())
+}
+
+async fn record_and_sync_killua_work_log(
+  app: &EventHub,
+  db: &Arc<Database>,
+  settings: &AppSettings,
+  room: &Room,
+  mode: &str,
+  user_prompt: &str,
+  session_started_at: &str,
+  commander_or_first_id: Option<&str>,
+) {
+  let msgs = db.list_messages(&room.id, 120).unwrap_or_default();
+  let session_replies: Vec<ChatMessage> = msgs
+    .into_iter()
+    .filter(|m| {
+      m.sender_type == "agent"
+        && m.created_at.as_str() >= session_started_at
+        && !m.content.trim().is_empty()
+    })
+    .collect();
+
+  if session_replies.is_empty() {
+    return;
+  }
+
+  let mut agents_names: Vec<String> = Vec::new();
+  let mut summary_lines: Vec<String> = Vec::new();
+  for m in &session_replies {
+    let name = m
+      .agent_name
+      .clone()
+      .unwrap_or_else(|| "Agent".to_string());
+    if !agents_names.contains(&name) {
+      agents_names.push(name.clone());
+    }
+    let clip: String = m.content.trim().chars().take(420).collect();
+    summary_lines.push(format!("• {} [{}]: {}", name, m.provider_used.as_deref().unwrap_or("muse"), clip));
+  }
+
+  let log = KilluaWorkLog {
+    id: Uuid::new_v4().to_string(),
+    room_id: room.id.clone(),
+    room_name: room.name.clone(),
+    mode: mode.to_string(),
+    prompt: user_prompt.chars().take(280).collect(),
+    agents_used: agents_names.join(", "),
+    summary: summary_lines.join("\n"),
+    status: "local".to_string(),
+    muse_thread_url: None,
+    sync_error: None,
+    created_at: Utc::now().to_rfc3339(),
+  };
+
+  if db.insert_killua_log(&log).is_ok() {
+    if let Some(src_id) = commander_or_first_id {
+      emit_pulse(app, src_id, "owner", "LAPOR", "#34d399");
+    }
+    emit_pulse(app, "owner", "operator", "LOG → WA", "#38bdf8");
+    emit_event(app, WarRoomEvent::KilluaLogUpdated { log: log.clone() });
+    emit_ticker(
+      app,
+      format!("{} menyimpan log pengerjaan [{}]", settings.owner_name, room.name),
+      "system",
+    );
+
+    if settings.auto_sync_killua_logs {
+      let _ = sync_log_entry_to_killua_muse(app, db, &log.id).await;
+    }
+  }
+}
+
+pub async fn sync_log_entry_to_killua_muse(
+  app: &EventHub,
+  db: &Arc<Database>,
+  log_id: &str,
+) -> Result<KilluaWorkLog, String> {
+  let log = db
+    .get_killua_log(log_id)?
+    .ok_or_else(|| "Killua log entry not found".to_string())?;
+  let settings = db.get_settings().unwrap_or_default();
+  let Some(owner_acc_id) = settings.owner_muse_account_id.as_deref() else {
+    return Ok(log);
+  };
+  let Some(secret) = db.get_muse_account_secret(owner_acc_id)? else {
+    return Ok(log);
+  };
+  if secret.cookie_header.trim().is_empty() {
+    // No Muse cookie configured for Killua yet — keep cleanly as local log
+    return Ok(log);
+  }
+
+  let proxy_parsed = crate::storage::resolve_effective_proxy(secret.proxy_url.as_deref(), &settings);
+  let archive_prompt = format!(
+    "[ARCHIVE LOG PENGERJAAN — LOG-ONLY MODE]\n\
+Aturan: Akun {} ini hanya menyimpan arsip log pengerjaan Agents Hub untuk diteruskan/dibaca Operator via WhatsApp.\n\
+JANGAN mengeksekusi tugas baru atau membalas panjang; cukup simpan dan balas 1 baris: \"LOG TERCATAT\".\n\n\
+Channel: #{}\n\
+Mode: {}\n\
+Waktu: {}\n\
+Agen: {}\n\
+Instruksi: {}\n\n\
+Ringkasan Hasil:\n{}",
+    settings.owner_name,
+    log.room_name,
+    log.mode.to_uppercase(),
+    log.created_at,
+    log.agents_used,
+    log.prompt,
+    log.summary
+  );
+
+  let aa_flag = AtomicBool::new(false);
+  let aa_cfg = MuseInlineAutoApprove {
+    enabled: &aa_flag,
+    max_rounds: 0,
+    pick_decision: &pick_safe_muse_decision,
+  };
+
+  let outcome = crate::tunnel_bridge::call_muse_or_tunnel(
+    proxy_parsed.as_ref(),
+    &secret.cookie_header,
+    &archive_prompt,
+    None,
+    Some(&aa_cfg),
+  )
+  .await;
+
+  let updated = match outcome {
+    ProtocolOutcome::Ok(reply) => {
+      let _ = db.update_muse_account_status(owner_acc_id, "authenticated", None, None, None, None, None);
+      emit_ticker(
+        app,
+        format!("Log pengerjaan tersinkron ke Muse {} (WA Log Hub)", settings.owner_name),
+        "reply",
+      );
+      db.update_killua_log_sync(log_id, "synced_muse", reply.thread_url, None)?
+        .unwrap_or(log)
+    }
+    ProtocolOutcome::NeedsAuth(reason) => {
+      let msg = format!("Muse Killua expired: {reason}");
+      emit_ticker(app, msg.clone(), "error");
+      db.update_killua_log_sync(log_id, "sync_error", None, Some(msg))?
+        .unwrap_or(log)
+    }
+    ProtocolOutcome::FallbackWebView(reason) => {
+      let msg = format!("Sync Killua gagal: {reason}");
+      emit_ticker(app, msg.clone(), "error");
+      db.update_killua_log_sync(log_id, "sync_error", None, Some(msg))?
+        .unwrap_or(log)
+    }
+    ProtocolOutcome::NeedsApproval { approval, .. } => {
+      let msg = format!("Muse Killua butuh approval: {}", approval.summary);
+      db.update_killua_log_sync(log_id, "sync_error", None, Some(msg))?
+        .unwrap_or(log)
+    }
+  };
+
+  emit_event(app, WarRoomEvent::KilluaLogUpdated { log: updated.clone() });
+  Ok(updated)
 }

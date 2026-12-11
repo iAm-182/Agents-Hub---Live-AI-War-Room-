@@ -1,15 +1,74 @@
 use base64::Engine as _;
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub async fn connect_proxied_tcp(
+static WEBVIEW_PROXY_BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
+
+pub enum ProxiedStream {
+  Tcp(TcpStream),
+  Tls(tokio_native_tls::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for ProxiedStream {
+  fn poll_read(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      ProxiedStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+      ProxiedStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+    }
+  }
+}
+
+impl AsyncWrite for ProxiedStream {
+  fn poll_write(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    match self.get_mut() {
+      ProxiedStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+      ProxiedStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+    }
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      ProxiedStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+      ProxiedStream::Tls(s) => Pin::new(s).poll_flush(cx),
+    }
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    match self.get_mut() {
+      ProxiedStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+      ProxiedStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+    }
+  }
+}
+
+fn connect_default_port(scheme: &str) -> u16 {
+  match scheme {
+    "https" => 443,
+    "socks5" | "socks5h" => 1080,
+    _ => 8080,
+  }
+}
+
+pub async fn connect_proxied_stream(
   proxy_url: Option<&url::Url>,
   target_host: &str,
   target_port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<ProxiedStream, String> {
   let clean_host = target_host.trim_matches(['[', ']']);
   let Some(proxy) = proxy_url else {
     let addr = format!("{clean_host}:{target_port}");
@@ -18,13 +77,15 @@ pub async fn connect_proxied_tcp(
       .map_err(|_| format!("TCP connect timeout to {addr}"))?
       .map_err(|e| format!("TCP connect failed to {addr}: {e}"))?;
     let _ = stream.set_nodelay(true);
-    return Ok(stream);
+    return Ok(ProxiedStream::Tcp(stream));
   };
 
   let proxy_host = proxy
     .host_str()
     .ok_or_else(|| "Proxy URL missing host".to_string())?;
-  let proxy_port = proxy.port_or_known_default().unwrap_or(8080);
+  let proxy_port = proxy
+    .port_or_known_default()
+    .unwrap_or_else(|| connect_default_port(proxy.scheme()));
   let proxy_addr = format!("{proxy_host}:{proxy_port}");
 
   let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
@@ -36,17 +97,166 @@ pub async fn connect_proxied_tcp(
   match proxy.scheme() {
     "socks5" | "socks5h" => {
       socks5_handshake(&mut stream, proxy, clean_host, target_port).await?;
-      Ok(stream)
+      Ok(ProxiedStream::Tcp(stream))
+    }
+    "https" => {
+      let connector = native_tls::TlsConnector::new()
+        .map_err(|e| format!("HTTPS proxy TLS init failed: {e}"))?;
+      let tokio_tls = tokio_native_tls::TlsConnector::from(connector);
+      let mut tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tls.connect(proxy_host, stream))
+        .await
+        .map_err(|_| format!("HTTPS proxy TLS handshake timeout ({proxy_host})"))?
+        .map_err(|e| format!("HTTPS proxy TLS handshake failed ({proxy_host}): {e}"))?;
+      http_connect_handshake(&mut tls_stream, proxy, clean_host, target_port).await?;
+      Ok(ProxiedStream::Tls(tls_stream))
     }
     _ => {
       http_connect_handshake(&mut stream, proxy, clean_host, target_port).await?;
-      Ok(stream)
+      Ok(ProxiedStream::Tcp(stream))
     }
   }
 }
 
-async fn http_connect_handshake(
-  stream: &mut TcpStream,
+/// Returns a WebView2-compatible proxy URL: if `upstream` uses `https://` TLS or
+/// carries auth credentials, starts a tiny local loopback CONNECT relay once per
+/// upstream URL so WebView2 never hits `http://` scheme mismatch or 407 prompts.
+pub async fn ensure_webview_proxy_url(upstream: &url::Url) -> Result<url::Url, String> {
+  let needs_bridge = upstream.scheme() == "https"
+    || !upstream.username().is_empty()
+    || upstream.password().is_some();
+  if !needs_bridge {
+    return Ok(upstream.clone());
+  }
+
+  let key = upstream.as_str().to_string();
+  let cache = WEBVIEW_PROXY_BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(existing) = guard.get(&key) {
+      return Ok(existing.clone());
+    }
+  }
+
+  let listener = TcpListener::bind("127.0.0.1:0")
+    .await
+    .map_err(|e| format!("Failed binding local WebView proxy bridge: {e}"))?;
+  let local_addr = listener
+    .local_addr()
+    .map_err(|e| format!("Failed reading local proxy port: {e}"))?;
+  let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
+    .map_err(|e| e.to_string())?;
+
+  let upstream_owned = upstream.clone();
+  tokio::spawn(async move {
+    loop {
+      let Ok((mut client, _)) = listener.accept().await else {
+        break;
+      };
+      let up = upstream_owned.clone();
+      tokio::spawn(async move {
+        let _ = relay_webview_client(&mut client, &up).await;
+      });
+    }
+  });
+
+  if let Ok(mut guard) = cache.lock() {
+    guard.insert(key, local_url.clone());
+  }
+  Ok(local_url)
+}
+
+async fn relay_webview_client(client: &mut TcpStream, upstream: &url::Url) -> Result<(), String> {
+  let _ = client.set_nodelay(true);
+  let mut buf = Vec::with_capacity(2048);
+  let mut tmp = [0u8; 1024];
+  let head_end;
+  loop {
+    let n = tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp))
+      .await
+      .map_err(|_| "Local proxy read timeout".to_string())?
+      .map_err(|e| e.to_string())?;
+    if n == 0 {
+      return Err("Client closed".to_string());
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      head_end = pos + 4;
+      break;
+    }
+    if buf.len() > 32_768 {
+      return Err("Request header too large".to_string());
+    }
+  }
+
+  let head_str = std::str::from_utf8(&buf[..head_end]).unwrap_or_default();
+  let first_line = head_str.lines().next().unwrap_or_default();
+  let mut parts = first_line.split_whitespace();
+  let method = parts.next().unwrap_or_default();
+  let target = parts.next().unwrap_or_default();
+
+  if method.eq_ignore_ascii_case("CONNECT") {
+    let (host, port) = if let Some((h, p)) = target.rsplit_once(':') {
+      (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(443))
+    } else {
+      (target.trim_matches(['[', ']']), 443)
+    };
+    let mut remote = match connect_proxied_stream(Some(upstream), host, port).await {
+      Ok(s) => s,
+      Err(e) => {
+        let _ = client
+          .write_all(format!("HTTP/1.1 502 Bad Gateway\r\n\r\n{e}").as_bytes())
+          .await;
+        return Err(e);
+      }
+    };
+    client
+      .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+      .await
+      .map_err(|e| e.to_string())?;
+    if head_end < buf.len() {
+      remote
+        .write_all(&buf[head_end..])
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let _ = tokio::io::copy_bidirectional(client, &mut remote).await;
+    Ok(())
+  } else if let Ok(req_url) = url::Url::parse(target) {
+    let host = req_url.host_str().unwrap_or_default();
+    let port = req_url.port_or_known_default().unwrap_or(80);
+    let mut remote = connect_proxied_stream(Some(upstream), host, port).await?;
+    remote.write_all(&buf).await.map_err(|e| e.to_string())?;
+    let _ = tokio::io::copy_bidirectional(client, &mut remote).await;
+    Ok(())
+  } else {
+    let _ = client
+      .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+      .await;
+    Err("Unsupported proxy request".to_string())
+  }
+}
+
+fn decode_percent_userinfo(raw: &str) -> String {
+  let bytes = raw.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+        if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+          out.push(val);
+          i += 3;
+          continue;
+        }
+      }
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+  stream: &mut S,
   proxy: &url::Url,
   target_host: &str,
   target_port: u16,
@@ -55,7 +265,9 @@ async fn http_connect_handshake(
     "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
   );
   if !proxy.username().is_empty() || proxy.password().is_some() {
-    let creds = format!("{}:{}", proxy.username(), proxy.password().unwrap_or(""));
+    let user = decode_percent_userinfo(proxy.username());
+    let pass = proxy.password().map(decode_percent_userinfo).unwrap_or_default();
+    let creds = format!("{user}:{pass}");
     let b64 = base64::engine::general_purpose::STANDARD.encode(creds);
     req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
   }
@@ -123,8 +335,10 @@ async fn socks5_handshake(
   }
 
   if resp[1] == 0x02 {
-    let user = proxy.username().as_bytes();
-    let pass = proxy.password().unwrap_or("").as_bytes();
+    let user_decoded = decode_percent_userinfo(proxy.username());
+    let pass_decoded = proxy.password().map(decode_percent_userinfo).unwrap_or_default();
+    let user = user_decoded.as_bytes();
+    let pass = pass_decoded.as_bytes();
     let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
     auth.push(0x01);
     auth.push(user.len().min(255) as u8);
